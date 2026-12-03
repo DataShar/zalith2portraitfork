@@ -1,0 +1,484 @@
+diff --git a/common/src/main/kotlin/net/typho/vibrancy/block/impl/RayPointLight.kt b/common/src/main/kotlin/net/typho/vibrancy/block/impl/RayPointLight.kt
+index a82c523..4e71892 100644
+--- a/common/src/main/kotlin/net/typho/vibrancy/block/impl/RayPointLight.kt
++++ b/common/src/main/kotlin/net/typho/vibrancy/block/impl/RayPointLight.kt
+@@ -31,6 +31,8 @@ import org.joml.Matrix4f
+ import org.joml.Vector3f
+ import org.lwjgl.system.NativeResource
+ import kotlin.math.ceil
++import net.typho.vibrancy.util.TextureBuffers
++import net.typho.vibrancy.util.Diag
+ 
+ open class RayPointLight(
+     @JvmField
+@@ -51,10 +53,6 @@ open class RayPointLight(
+                     GlFlag.CULL_FACE,
+                     GlFlag.BLEND
+                 )),
+-                BindBufferBaseShard(
+-                    { light.shadows.shadowMesh.vbo.cast(BufferType.SHADER_STORAGE_BUFFER) },
+-                    0
+-                ),
+                 FramebufferShard(
+                     { light.shadows.lightMesh.value!!.target },
+                     true
+@@ -63,6 +61,7 @@ open class RayPointLight(
+                     Vibrancy.id("block/raytraced/blit")
+                 ) { shader ->
+                     shader.setCommonUniforms(data)
++                    TextureBuffers.bind(shader.getUniform("ShadowQuadBuffer"), light.shadows.shadowMesh.vbo)
+                     shader.getUniform("ProjMat")?.setValue(Matrix4f(data.projMat))
+                     shader.getUniform("ModelViewMat")?.setValue(Matrix4f(data.modelViewMat))
+                     shader.getUniform("Sampler0")?.setSampler(TextureUtil.INSTANCE.blockAtlas)
+@@ -81,6 +80,7 @@ open class RayPointLight(
+         blitSettings.bind()
+         LightMesh.blitLight(info)
+         blitSettings.unbind()
++        Diag.readTarget("ray", "light@$blockPos radius=$radius color=$color pos=$absolutePos faces=${info.lightFaces.size} atlas=${info.atlasResult.width}x${info.atlasResult.height}", this.shadows.lightMesh.value!!.target)
+         data.target.viewport() // TODO
+     }
+     val boxBuffer by lazy {
+diff --git a/common/src/main/kotlin/net/typho/vibrancy/block/impl/SubtleLightStorage.kt b/common/src/main/kotlin/net/typho/vibrancy/block/impl/SubtleLightStorage.kt
+index 50ba501..ff66060 100644
+--- a/common/src/main/kotlin/net/typho/vibrancy/block/impl/SubtleLightStorage.kt
++++ b/common/src/main/kotlin/net/typho/vibrancy/block/impl/SubtleLightStorage.kt
+@@ -28,6 +28,7 @@ import org.lwjgl.system.NativeResource
+ import java.util.*
+ import java.util.concurrent.CompletableFuture
+ import java.util.function.Consumer
++import net.typho.vibrancy.util.Diag
+ 
+ class SubtleLightStorage : ChunkedBlockLightStorage<SubtleLightInfo, SubtleLightStorage.Chunk>(SubtleLightType) {
+     @JvmField
+@@ -110,6 +111,8 @@ class SubtleLightStorage : ChunkedBlockLightStorage<SubtleLightInfo, SubtleLight
+                 val chunk = getOrCreateChunk(manager, data.level, pos)
+ 
+                 fun impl(): Consumer<RenderEventData>? {
++                    Diag.log("subtle-impl", "chunk $pos lights=${chunk.map.size}")
++
+                     chunk.box = chunk.map.values.fold(null) { box, light ->
+                         if (box == null) light.boundingBox else box.minmax(light.boundingBox)
+                     }
+@@ -149,11 +152,14 @@ class SubtleLightStorage : ChunkedBlockLightStorage<SubtleLightInfo, SubtleLight
+                         chunk.ssbo.upload(ssboBuffer.flip())
+                         MemoryUtil.memFree(ssboBuffer)
+ 
++                        Diag.log("subtle-chunk", "chunk $pos lights=${chunk.size} faces=${faces.size} atlas=${atlasResult.width}x${atlasResult.height}")
++
+                         if (faces.isNotEmpty()) {
+                             val blitSettings = SubtleLightType.meshBlitSettings(data, chunk)
+                             blitSettings.bind()
+                             LightMesh.blitLight(LightMesh.LightBlitInfo(atlasResult, faces))
+                             blitSettings.unbind()
++                            Diag.readTarget("subtle", "chunk $pos faces=${faces.size}", chunk.mesh.value!!.target)
+                         }
+ 
+                         data.target.viewport() // TODO
+@@ -177,7 +183,7 @@ class SubtleLightStorage : ChunkedBlockLightStorage<SubtleLightInfo, SubtleLight
+         @JvmField
+         val mesh: GlResourcePool<LightMesh>.Handle = LightMesh.pool.poll(),
+         @JvmField
+-        val ssbo: GlBuffer = GlBuffer(BufferType.SHADER_STORAGE_BUFFER, BufferUsage.STATIC_DRAW)
++        val ssbo: GlBuffer = GlBuffer(BufferType.ARRAY_BUFFER, BufferUsage.STATIC_DRAW)
+     ) : HashMapBlockLightStorage<SubtleLightInfo, SubtleLight>(SubtleLightType), NativeResource {
+         @JvmField
+         var box: AABB? = null
+diff --git a/common/src/main/kotlin/net/typho/vibrancy/block/impl/SubtleLightType.kt b/common/src/main/kotlin/net/typho/vibrancy/block/impl/SubtleLightType.kt
+index b186730..d125fca 100644
+--- a/common/src/main/kotlin/net/typho/vibrancy/block/impl/SubtleLightType.kt
++++ b/common/src/main/kotlin/net/typho/vibrancy/block/impl/SubtleLightType.kt
+@@ -11,6 +11,8 @@ import net.typho.vibrancy.LightRenderResult
+ import net.typho.vibrancy.Vibrancy
+ import net.typho.vibrancy.block.BlockLightType
+ import net.typho.vibrancy.shadows.LightMesh
++import net.typho.vibrancy.util.TextureBuffers
++import net.typho.vibrancy.util.Diag
+ 
+ object SubtleLightType : BlockLightType<SubtleLightInfo, SubtleLightStorage> {
+     @JvmStatic
+@@ -22,10 +24,6 @@ object SubtleLightType : BlockLightType<SubtleLightInfo, SubtleLightStorage> {
+                 GlFlag.CULL_FACE,
+                 GlFlag.BLEND
+             )),
+-            BindBufferBaseShard(
+-                { chunk.ssbo },
+-                0
+-            ),
+             FramebufferShard(
+                 { chunk.mesh.value!!.target },
+                 true
+@@ -35,6 +33,7 @@ object SubtleLightType : BlockLightType<SubtleLightInfo, SubtleLightStorage> {
+             ) { shader ->
+                 shader.setCommonUniforms(data)
+ 
++                TextureBuffers.bind(shader.getUniform("LightBuffer"), chunk.ssbo)
+                 shader.getUniform("LightBrightness")?.setValue(Vibrancy.config.blockLights.subtle.brightness)
+             }
+         )
+@@ -51,6 +50,8 @@ object SubtleLightType : BlockLightType<SubtleLightInfo, SubtleLightStorage> {
+     override fun render(manager: LightManager, data: RenderEventData, lights: SubtleLightStorage, fbo: GlFramebuffer): LightRenderResult {
+         val result = LightRenderResult(numRendered = 0)
+ 
++        Diag.log("subtle-render", "enabled=${Vibrancy.config.blockLights.subtle.enabled} chunks=${lights.chunks.size}")
++
+         if (Vibrancy.config.blockLights.subtle.enabled) {
+             lights.checkDirty(manager, data)
+ 
+diff --git a/common/src/main/kotlin/net/typho/vibrancy/shadows/LightMesh.kt b/common/src/main/kotlin/net/typho/vibrancy/shadows/LightMesh.kt
+index c2bc0d6..c04439c 100644
+--- a/common/src/main/kotlin/net/typho/vibrancy/shadows/LightMesh.kt
++++ b/common/src/main/kotlin/net/typho/vibrancy/shadows/LightMesh.kt
+@@ -15,6 +15,7 @@ import net.typho.vibrancy.TextureAtlas
+ import net.typho.vibrancy.Vibrancy
+ import org.lwjgl.system.NativeResource
+ import java.awt.Dimension
++import net.typho.vibrancy.util.Diag
+ 
+ open class LightMesh : NativeResource {
+     companion object {
+@@ -144,7 +145,7 @@ open class LightMesh : NativeResource {
+     )
+     @JvmField
+     val texture = NeoTexture2D(
+-        TextureFormat.R11F_G11F_B10F
++        TextureFormat.RGBA16F // was R11F_G11F_B10F: invalid RGBA/R11F combo on GLES, so unrenderable on MobileGlues
+     )
+     @JvmField
+     val target = NeoFramebuffer(
+@@ -157,6 +158,8 @@ open class LightMesh : NativeResource {
+         protected set
+ 
+     fun draw(shader: GlShader) {
++        Diag.log("draw", "empty=$empty target=${target.width}x${target.height} sampler1=${shader.getUniform("Sampler1") != null}")
++
+         if (!empty) {
+             shader.getUniform("Sampler1")?.setSampler(texture)
+             mesh.draw()
+diff --git a/common/src/main/kotlin/net/typho/vibrancy/util/Diag.kt b/common/src/main/kotlin/net/typho/vibrancy/util/Diag.kt
+new file mode 100644
+index 0000000..a13ffc7
+--- /dev/null
++++ b/common/src/main/kotlin/net/typho/vibrancy/util/Diag.kt
+@@ -0,0 +1,61 @@
++package net.typho.vibrancy.util
++
++import net.typho.big_shot_lib.api.client.opengl.buffers.NeoFramebuffer
++import org.lwjgl.opengl.GL11
++import org.lwjgl.opengl.GL30
++import org.lwjgl.system.MemoryUtil
++import org.slf4j.LoggerFactory
++
++/** Temporary debugging helper: logs what each stage of the light pipeline produces. */
++object Diag {
++    private val logger = LoggerFactory.getLogger("VibrancyDiag")
++    private val counts = java.util.concurrent.ConcurrentHashMap<String, Int>()
++
++    @JvmStatic
++    fun log(key: String, msg: String) {
++        val c = counts.merge(key, 1, Int::plus) ?: 1
++        if (c <= 6) {
++            logger.info("[{}#{}] {}", key, c, msg)
++        }
++    }
++
++    /** Reads back the top rows of a light texture and logs how much non-black data it holds. */
++    @JvmStatic
++    fun readTarget(key: String, desc: String, target: NeoFramebuffer) {
++        if ((counts[key] ?: 0) >= 6) {
++            return
++        }
++
++        try {
++            val w = target.width
++            val h = minOf(target.height, 256)
++            val prev = GL11.glGetInteger(GL30.GL_FRAMEBUFFER_BINDING)
++            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, target.glId)
++            val status = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER)
++            val buf = MemoryUtil.memAllocFloat(w * h * 4)
++            GL11.glReadPixels(0, 0, w, h, GL11.GL_RGBA, GL11.GL_FLOAT, buf)
++            val max = FloatArray(4)
++            val nz = IntArray(4)
++
++            for (i in 0 until w * h) {
++                for (c in 0 until 4) {
++                    val v = buf.get(i * 4 + c)
++
++                    if (v > 0f) {
++                        nz[c]++
++                    }
++
++                    if (v > max[c]) {
++                        max[c] = v
++                    }
++                }
++            }
++
++            MemoryUtil.memFree(buf)
++            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, prev)
++            log(key, "$desc tex=${target.width}x${target.height} fbStatus=0x${status.toString(16)} pixels=${w * h} nonZero(RGBA)=${nz.toList()} max(RGBA)=${max.toList()}")
++        } catch (t: Throwable) {
++            logger.error("readTarget failed", t)
++        }
++    }
++}
+diff --git a/common/src/main/kotlin/net/typho/vibrancy/util/TextureBuffers.kt b/common/src/main/kotlin/net/typho/vibrancy/util/TextureBuffers.kt
+new file mode 100644
+index 0000000..255f4c7
+--- /dev/null
++++ b/common/src/main/kotlin/net/typho/vibrancy/util/TextureBuffers.kt
+@@ -0,0 +1,43 @@
++package net.typho.vibrancy.util
++
++import net.typho.big_shot_lib.api.client.opengl.buffers.GlBuffer
++import net.typho.big_shot_lib.api.client.opengl.shaders.uniforms.GlUniform
++import net.typho.big_shot_lib.api.client.opengl.util.OpenGL
++import net.typho.big_shot_lib.api.client.opengl.util.TextureType
++import org.lwjgl.opengl.GL30.GL_R32UI
++import org.lwjgl.opengl.GL31.GL_TEXTURE_BUFFER
++import org.lwjgl.opengl.GL31.glTexBuffer
++
++/**
++ * Replacement for shader storage buffers (OpenGL 4.3) using buffer textures (OpenGL 3.1).
++ * The shader reads the same bytes with texelFetch on a usamplerBuffer, one 32-bit word per texel.
++ * Works on translation layers like MobileGlues that don't implement SSBOs properly.
++ */
++object TextureBuffers {
++    private var texId = 0
++
++    /**
++     * Attaches [buffer] to a buffer texture and binds it to the sampler [uniform].
++     * Must be called on the render thread, right before the draw call that reads it.
++     */
++    @JvmStatic
++    fun bind(uniform: GlUniform?, buffer: GlBuffer) {
++        if (uniform == null) {
++            Diag.log("tbo", "bind SKIPPED: sampler uniform not found in shader (buffer=${buffer.glId})")
++            return
++        }
++
++        Diag.log("tbo", "bind buffer=${buffer.glId} uniformFound=true")
++
++        if (texId == 0) {
++            texId = OpenGL.INSTANCE.createTexture()
++        }
++
++        // re-attach every time: the buffer may have been re-uploaded since last use
++        OpenGL.INSTANCE.bindTexture(TextureType.TEXTURE_BUFFER, texId)
++        glTexBuffer(GL_TEXTURE_BUFFER, GL_R32UI, buffer.glId)
++        OpenGL.INSTANCE.bindTexture(TextureType.TEXTURE_BUFFER, 0)
++
++        uniform.setSampler(TextureType.TEXTURE_BUFFER, texId)
++    }
++}
+diff --git a/common/src/main/resources/assets/vibrancy/neo/shaders/block/raytraced/blit.fsh b/common/src/main/resources/assets/vibrancy/neo/shaders/block/raytraced/blit.fsh
+index ff781bc..38061d7 100644
+--- a/common/src/main/resources/assets/vibrancy/neo/shaders/block/raytraced/blit.fsh
++++ b/common/src/main/resources/assets/vibrancy/neo/shaders/block/raytraced/blit.fsh
+@@ -1,11 +1,38 @@
+-#version 430
++#version 410
+ 
+ #include "vibrancy:include/fragment"
+ #include "vibrancy:include/rays"
+ 
+-layout(std430, binding = 0) buffer ShadowQuadBuffer {
+-    Quad shadowQuads[];
+-};
++// 32 words per quad (std430 layout of the old SSBO), 8 words per vertex:
++// pos.xyz, pad, uv.xy, color, pad
++uniform usamplerBuffer ShadowQuadBuffer;
++
++float fetchFloat(int i) {
++    return uintBitsToFloat(texelFetch(ShadowQuadBuffer, i).r);
++}
++
++Quad fetchQuad(int index) {
++    int b = index * 32;
++    Quad q;
++
++    q.v1 = vec3(fetchFloat(b), fetchFloat(b + 1), fetchFloat(b + 2));
++    q.uv1 = vec2(fetchFloat(b + 4), fetchFloat(b + 5));
++    q.color1 = texelFetch(ShadowQuadBuffer, b + 6).r;
++
++    q.v2 = vec3(fetchFloat(b + 8), fetchFloat(b + 9), fetchFloat(b + 10));
++    q.uv2 = vec2(fetchFloat(b + 12), fetchFloat(b + 13));
++    q.color2 = texelFetch(ShadowQuadBuffer, b + 14).r;
++
++    q.v3 = vec3(fetchFloat(b + 16), fetchFloat(b + 17), fetchFloat(b + 18));
++    q.uv3 = vec2(fetchFloat(b + 20), fetchFloat(b + 21));
++    q.color3 = texelFetch(ShadowQuadBuffer, b + 22).r;
++
++    q.v4 = vec3(fetchFloat(b + 24), fetchFloat(b + 25), fetchFloat(b + 26));
++    q.uv4 = vec2(fetchFloat(b + 28), fetchFloat(b + 29));
++    q.color4 = texelFetch(ShadowQuadBuffer, b + 30).r;
++
++    return q;
++}
+ 
+ uniform sampler2D Sampler0;
+ 
+@@ -31,17 +58,44 @@ vec4 test(Quad q, Ray check) {
+ }
+ 
+ void main() {
+-    //vec2 step = 1 / (vec2(sprite.width, sprite.height) * 3);
+-
+     vec3 delta = LightPos - vertexPos;
+     vec3 dir = normalize(delta);
+     float len = length(delta);
+ 
+     Ray ray = Ray(vertexPos, dir, len);
+ 
+-    fragColor = samplePointLight(LightPos, vertexPos, LightRadius, LightColor);
++    vec4 base = samplePointLight(LightPos, vertexPos, LightRadius, LightColor);
++    fragColor = base;
++
++    int quadCount = textureSize(ShadowQuadBuffer) / 32;
++    int blocked = 0;
++
++    for (int i = 0; i < quadCount; i++) {
++        vec4 t = test(fetchQuad(i), ray);
+ 
+-    for (uint i = 0u; i < shadowQuads.length(); i++) {
+-        fragColor *= test(shadowQuads[i], ray);
++        if (max(t.r, max(t.g, t.b)) <= 0.0) {
++            blocked++;
++        }
++
++        fragColor *= t;
+     }
++
++    float tboNonZero = 0.0;
++
++    for (int k = 0; k < 8; k++) {
++        if (texelFetch(ShadowQuadBuffer, k).r != 0u) {
++            tboNonZero = 1.0;
++        }
++    }
++
++    float fm = max(fragColor.r, max(fragColor.g, fragColor.b));
++
++    // DIAGNOSTIC OUTPUT (temporary): R = light before shadows, G = 0.25 if TBO has quads + 0.5 if TBO data is non-zero,
++    // B = light after shadows (0.9 means NaN), A = fraction of quads that fully blocked the light
++    fragColor = vec4(
++        max(base.r, max(base.g, base.b)),
++        (quadCount > 0 ? 0.25 : 0.0) + tboNonZero * 0.5,
++        isnan(fm) ? 0.9 : fm,
++        float(blocked) / float(max(quadCount, 1))
++    );
+ }
+diff --git a/common/src/main/resources/assets/vibrancy/neo/shaders/block/subtle/blit.fsh b/common/src/main/resources/assets/vibrancy/neo/shaders/block/subtle/blit.fsh
+index c328f3f..c27e29f 100644
+--- a/common/src/main/resources/assets/vibrancy/neo/shaders/block/subtle/blit.fsh
++++ b/common/src/main/resources/assets/vibrancy/neo/shaders/block/subtle/blit.fsh
+@@ -1,16 +1,14 @@
+-#version 430
++#version 410
+ 
+ #include "vibrancy:include/fragment"
+ #include "vibrancy:include/rays"
+ 
+-struct Light {
+-    vec3 color;
+-    vec3 pos;
+-};
++// 8 words per light (std430 layout of the old SSBO): color.xyz, pad, pos.xyz, pad
++uniform usamplerBuffer LightBuffer;
+ 
+-layout(std430, binding = 0) buffer LightBuffer {
+-    Light lights[];
+-};
++float fetchFloat(int i) {
++    return uintBitsToFloat(texelFetch(LightBuffer, i).r);
++}
+ 
+ uniform float LightBrightness;
+ 
+@@ -21,9 +19,13 @@ out vec4 fragColor;
+ void main() {
+     fragColor = vec4(0);
+ 
+-    for (uint i = 0u; i < lights.length(); i++) {
+-        Light light = lights[i];
++    int count = textureSize(LightBuffer) / 8;
++
++    for (int i = 0; i < count; i++) {
++        int b = i * 8;
++        vec3 color = vec3(fetchFloat(b), fetchFloat(b + 1), fetchFloat(b + 2));
++        vec3 pos = vec3(fetchFloat(b + 4), fetchFloat(b + 5), fetchFloat(b + 6));
+ 
+-        fragColor = max(fragColor, sampleCubeLight(light.pos, vertexPos, 0.5, 1.5, light.color * LightBrightness));
++        fragColor = max(fragColor, sampleCubeLight(pos, vertexPos, 0.5, 1.5, color * LightBrightness));
+     }
+ }
+diff --git a/common/src/main/resources/assets/vibrancy/neo/shaders/light_mesh.fsh b/common/src/main/resources/assets/vibrancy/neo/shaders/light_mesh.fsh
+index f540210..aafaef2 100644
+--- a/common/src/main/resources/assets/vibrancy/neo/shaders/light_mesh.fsh
++++ b/common/src/main/resources/assets/vibrancy/neo/shaders/light_mesh.fsh
+@@ -14,5 +14,25 @@ in vec3 vertexPosition;
+ out vec4 fragColor;
+ 
+ void main() {
+-    fragColor = texelFetch(Sampler0, ivec2(texCoord0 * textureSize(Sampler0, 0)), 0) * texelFetch(Sampler1, ivec2(texCoord1), 0) * vertexColor;//, vertexPosition - CameraPos);
++    ivec2 size = textureSize(Sampler1, 0);
++    ivec2 uv = ivec2(texCoord1);
++    vec3 outColor = vec3(0.12);
++
++    if (gl_FragCoord.x < 468.0) {
++        // LEFT band: do the integer vertex coordinates arrive sensibly? (expect red/green repeating patterns per face)
++        outColor = vec3(fract(texCoord1.x / 32.0), fract(texCoord1.y / 32.0), 0.0);
++    } else if (gl_FragCoord.x < 936.0) {
++        // MIDDLE band: R = light texture is really wider than 1px, G = really taller than 1px, B = coordinates inside the texture
++        outColor = vec3(
++            size.x > 1 ? 1.0 : 0.0,
++            size.y > 1 ? 1.0 : 0.0,
++            (uv.x >= 0 && uv.y >= 0 && uv.x < size.x && uv.y < size.y) ? 1.0 : 0.0
++        );
++    } else {
++        // RIGHT band: baked light texture contents (x8), coordinates clamped into range
++        outColor = texelFetch(Sampler1, clamp(uv, ivec2(0), max(size - 1, ivec2(0))), 0).rgb * 8.0 + vec3(0.12);
++    }
++
++    // DIAGNOSTIC (temporary)
++    fragColor = vec4(outColor, 1.0);
+ }
+diff --git a/common/src/main/resources/assets/vibrancy/neo/shaders/light_mesh.vsh b/common/src/main/resources/assets/vibrancy/neo/shaders/light_mesh.vsh
+index 671990f..42d0ab7 100644
+--- a/common/src/main/resources/assets/vibrancy/neo/shaders/light_mesh.vsh
++++ b/common/src/main/resources/assets/vibrancy/neo/shaders/light_mesh.vsh
+@@ -1,4 +1,4 @@
+-#version 430
++#version 410
+ 
+ uniform mat4 ModelViewMat;
+ uniform mat4 ProjMat;
+diff --git a/fabric/src/main/kotlin/net/typho/vibrancy/VibrancyOpenGLChecker.kt b/fabric/src/main/kotlin/net/typho/vibrancy/VibrancyOpenGLChecker.kt
+index fbed862..b2533c0 100644
+--- a/fabric/src/main/kotlin/net/typho/vibrancy/VibrancyOpenGLChecker.kt
++++ b/fabric/src/main/kotlin/net/typho/vibrancy/VibrancyOpenGLChecker.kt
+@@ -8,11 +8,11 @@ import org.lwjgl.system.Platform
+ object VibrancyOpenGLChecker : ClientModInitializer {
+     override fun onInitializeClient() {
+         OpenGL.INSTANCE.recordRenderCall {
+-            if (!GL.getCapabilities().GL_ARB_shader_storage_buffer_object) {
++            if (!GL.getCapabilities().OpenGL32) {
+                 val text = if (Platform.get() == Platform.MACOSX)
+-                    "Vibrancy requires GL_ARB_shader_storage_buffer_object (OpenGL 4.3), which MacOS does not support, and there is no way to fix it."
++                    "Vibrancy requires OpenGL 3.2, which your system does not support."
+                 else
+-                    "Vibrancy requires GL_ARB_shader_storage_buffer_object (OpenGL 4.3), which your system does not support. This can typically be solved by updating your GPU drivers."
++                    "Vibrancy requires OpenGL 3.2, which your system does not support. This can typically be solved by updating your GPU drivers."
+                 throw UnsupportedOperationException(text)
+             }
+         }
+diff --git a/gradle.properties b/gradle.properties
+index beaa43d..e7d9501 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -1,5 +1,5 @@
+ # Project
+-version=4.0.2
++version=4.0.2+tbodiag4
+ group=net.typho
+ 
+ # Common
